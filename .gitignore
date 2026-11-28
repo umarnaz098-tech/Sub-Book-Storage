@@ -1,0 +1,10 @@
+﻿.env
+.env.*
+!.env.example
+venv/
+__pycache__/
+*.pyc
+.git/
+.pytest_cache/
+staticfiles/
+media/
