@@ -19,17 +19,25 @@ from rest_framework_simplejwt.views import (
 urlpatterns = [
 
     # Django Admin
-    path("admin/", admin.site.urls),
+    path(
+        "admin/",
+        admin.site.urls,
+    ),
 
     # Sub Book Storage APIs
-    path("api/", include("API.urls")),
+    path(
+        "api/",
+        include("API.urls"),
+    ),
 
-    # JWT Authentication
+    # JWT Token Refresh
     path(
         "api/token/refresh/",
         TokenRefreshView.as_view(),
         name="token_refresh",
     ),
+
+    # JWT Token Verify
     path(
         "api/token/verify/",
         TokenVerifyView.as_view(),
@@ -56,11 +64,13 @@ urlpatterns = [
         SpectacularRedocView.as_view(url_name="schema"),
         name="redoc",
     ),
+
 ]
 
 
-# Development Media Files
+# Media Files - Development Only
 if settings.DEBUG:
+
     urlpatterns += static(
         settings.MEDIA_URL,
         document_root=settings.MEDIA_ROOT,
