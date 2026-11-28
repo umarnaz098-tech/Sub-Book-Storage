@@ -7,16 +7,18 @@ from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
 
 
+# Base Directory
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Environment Variables
 load_dotenv(BASE_DIR / ".env")
 
 
-# Security
+# Security Settings
 SECRET_KEY = os.getenv("SECRET_KEY")
 
-if not SECRET_KEY:
-    raise ImproperlyConfigured("SECRET_KEY is missing in .env")
+if not SECRET_KEY or SECRET_KEY == "ADD_YOUR_NEW_SECRET_KEY":
+    raise ImproperlyConfigured("SECRET_KEY is missing in .env file")
 
 DEBUG = os.getenv("DEBUG", "True").lower() == "true"
 
@@ -24,13 +26,13 @@ ALLOWED_HOSTS = [
     host.strip()
     for host in os.getenv(
         "ALLOWED_HOSTS",
-        "localhost,127.0.0.1"
+        "localhost,127.0.0.1",
     ).split(",")
     if host.strip()
 ]
 
 
-# Applications
+# Installed Applications
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
@@ -40,11 +42,11 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
 
     "rest_framework",
-    "rest_framework_simplejwt",
     "rest_framework_simplejwt.token_blacklist",
 
     "drf_spectacular",
     "django_celery_results",
+    "storages",
 
     "API",
 ]
@@ -62,8 +64,11 @@ MIDDLEWARE = [
 ]
 
 
-ROOT_URLCONF = "AuthenticationSystem.urls"
+# URL Configuration
+ROOT_URLCONF = "bookstorage.urls"
 
+
+# Templates
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
@@ -80,19 +85,21 @@ TEMPLATES = [
 ]
 
 
-WSGI_APPLICATION = "AuthenticationSystem.wsgi.application"
-ASGI_APPLICATION = "AuthenticationSystem.asgi.application"
+# WSGI and ASGI
+WSGI_APPLICATION = "bookstorage.wsgi.application"
+ASGI_APPLICATION = "bookstorage.asgi.application"
 
 
-# Database - PostgreSQL
+# PostgreSQL Database
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": os.getenv("POSTGRES_DB"),
         "USER": os.getenv("POSTGRES_USER"),
         "PASSWORD": os.getenv("POSTGRES_PASSWORD"),
-        "HOST": os.getenv("POSTGRES_HOST", "localhost"),
+        "HOST": os.getenv("POSTGRES_HOST", "db"),
         "PORT": os.getenv("POSTGRES_PORT", "5432"),
+        "CONN_MAX_AGE": 60,
     }
 }
 
@@ -111,14 +118,14 @@ REST_FRAMEWORK = {
 
 # API Documentation
 SPECTACULAR_SETTINGS = {
-    "TITLE": "Subscription Storage API",
+    "TITLE": "Sub Book Storage API",
     "DESCRIPTION": "Subscription Based File Storage Platform API",
     "VERSION": "1.0.0",
     "COMPONENT_SPLIT_REQUEST": True,
 }
 
 
-# JWT
+# JWT Configuration
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
@@ -177,7 +184,7 @@ DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 # Redis Configuration
 REDIS_URL = os.getenv(
     "REDIS_URL",
-    "redis://127.0.0.1:6379/1"
+    "redis://redis:6379/1",
 )
 
 CACHES = {
@@ -194,12 +201,12 @@ CACHES = {
 # Celery Configuration
 CELERY_BROKER_URL = os.getenv(
     "CELERY_BROKER_URL",
-    REDIS_URL
+    REDIS_URL,
 )
 
 CELERY_RESULT_BACKEND = os.getenv(
     "CELERY_RESULT_BACKEND",
-    REDIS_URL
+    REDIS_URL,
 )
 
 CELERY_ACCEPT_CONTENT = ["json"]
@@ -215,12 +222,12 @@ STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
 
 STRIPE_SUCCESS_URL = os.getenv(
     "STRIPE_SUCCESS_URL",
-    "http://localhost:8000/payment/success/"
+    "http://localhost:8000/payment/success/",
 )
 
 STRIPE_CANCEL_URL = os.getenv(
     "STRIPE_CANCEL_URL",
-    "http://localhost:8000/payment/cancel/"
+    "http://localhost:8000/payment/cancel/",
 )
 
 
@@ -229,19 +236,15 @@ AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 
 AWS_STORAGE_BUCKET_NAME = os.getenv("AWS_STORAGE_BUCKET_NAME")
-AWS_S3_REGION_NAME = os.getenv("AWS_S3_REGION_NAME", "us-east-1")
+AWS_S3_REGION_NAME = os.getenv(
+    "AWS_S3_REGION_NAME",
+    "ap-south-1",
+)
 
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = True
 AWS_S3_FILE_OVERWRITE = False
 
-# Keep uploaded files private
-AWS_S3_OBJECT_PARAMETERS = {
-    "CacheControl": "max-age=86400",
-}
-
-
-# Default storage
 STORAGES = {
     "default": {
         "BACKEND": "storages.backends.s3.S3Storage",
