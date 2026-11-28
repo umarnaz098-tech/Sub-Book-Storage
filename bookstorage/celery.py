@@ -3,10 +3,10 @@ from celery import Celery
 
 os.environ.setdefault(
     "DJANGO_SETTINGS_MODULE",
-    "SubBookStorage.settings",
+    "bookstorage.settings",
 )
 
-app = Celery("SubBookStorage")
+app = Celery("bookstorage")
 
 app.config_from_object(
     "django.conf:settings",
