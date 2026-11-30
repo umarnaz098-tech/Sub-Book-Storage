@@ -74,7 +74,7 @@ stripe.api_key = settings.STRIPE_SECRET_KEY
 def send_notification_email(email, subject, message):
 
     if not email:
-        return
+        return False
 
     try:
         send_email_task.delay(
@@ -82,8 +82,11 @@ def send_notification_email(email, subject, message):
             message,
             email,
         )
+        return True
+
     except Exception:
-        logger.exception("Email task could not be queued.")
+        logger.exception("Email could not be queued for %s.", email)
+        return False
 
 
 # ============================================================
@@ -126,7 +129,7 @@ def send_registration_otp(email, registration_data=None):
         timeout=OTP_RESEND_COOLDOWN,
     )
 
-    send_notification_email(
+    email_sent = send_notification_email(
         email,
         "Email Verification OTP",
         (
@@ -135,7 +138,10 @@ def send_registration_otp(email, registration_data=None):
         ),
     )
 
-    return True
+    if not email_sent:
+        cache.delete(f"otp_resend:{email}")
+
+    return email_sent
 
 
 def verify_registration_otp(email, otp):
@@ -295,6 +301,7 @@ class AuthViewSet(viewsets.ViewSet):
 
         if not send_registration_otp(email, registration_data):
             cache.delete(f"registration:{email}")
+            cache.delete(f"otp_resend:{email}")
             return Response(
                 {"message": "Unable to send OTP. Please try again."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -303,8 +310,8 @@ class AuthViewSet(viewsets.ViewSet):
         return Response(
             {
                 "message": (
-                    "OTP sent successfully. "
-                    "Verify your email to create your account."
+                    "OTP queued successfully. "
+                    "Check your email shortly to create your account."
                 )
             },
             status=status.HTTP_201_CREATED,
@@ -438,10 +445,14 @@ class AuthViewSet(viewsets.ViewSet):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
-        send_registration_otp(email, data)
+        if not send_registration_otp(email, data):
+            return Response(
+                {"message": "Unable to send OTP. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
-            {"message": "New OTP sent successfully."},
+            {"message": "New OTP queued successfully."},
             status=status.HTTP_200_OK,
         )
 
@@ -1051,6 +1062,10 @@ class StoredFileViewSet(viewsets.ModelViewSet):
 
         return subscription
 
+    @extend_schema(request=FileUploadSerializer)
+    def create(self, request, *args, **kwargs):
+        return self._upload_file(request)
+
     # UPLOAD FILE
     @extend_schema(request=FileUploadSerializer)
     @action(
@@ -1059,7 +1074,9 @@ class StoredFileViewSet(viewsets.ModelViewSet):
         parser_classes=[MultiPartParser, FormParser],
     )
     def upload(self, request):
+        return self._upload_file(request)
 
+    def _upload_file(self, request):
         subscription = self.check_active_subscription()
 
         if not subscription:

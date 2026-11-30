@@ -45,7 +45,7 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt.token_blacklist",
 
     "drf_spectacular",
-    "django_celery_results",
+   
     "storages",
 
     "API",
@@ -169,16 +169,24 @@ MEDIA_ROOT = BASE_DIR / "media"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 
-# Email Configuration
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+
+# Gmail SMTP Configuration
+
+EMAIL_BACKEND = "API.email_backend.GmailIPv4EmailBackend"
+
 EMAIL_HOST = "smtp.gmail.com"
 EMAIL_PORT = 587
+
 EMAIL_USE_TLS = True
+EMAIL_USE_SSL = False
+
+EMAIL_TIMEOUT = 15
 
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
 
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
+
 
 
 # Redis Configuration

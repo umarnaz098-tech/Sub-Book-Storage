@@ -12,13 +12,18 @@ def send_project_email(subject, message, recipient):
 
     recipient = recipient.strip().lower()
 
-    return send_mail(
+    sent_count = send_mail(
         subject,
         message,
         settings.DEFAULT_FROM_EMAIL,
         [recipient],
         fail_silently=False,
     )
+
+    if sent_count != 1:
+        raise RuntimeError("Email backend did not send the message.")
+
+    return sent_count
 
 
 # ==========================================
