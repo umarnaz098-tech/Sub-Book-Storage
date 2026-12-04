@@ -734,6 +734,107 @@ class SubscriptionPlanViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 # ============================================================
+# STRIPE CHECKOUT COMPLETION HELPER
+# ============================================================
+
+def _stripe_as_dict(obj):
+    """
+    Normalizes a Stripe SDK object (or an already-plain dict, e.g. from a
+    webhook payload) into a plain dict. Newer stripe-python versions no
+    longer support `.get()` on their objects (only `obj["key"]` / attribute
+    access), so this keeps the rest of the code simple and SDK-version safe.
+    """
+
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    return dict(obj)
+
+
+def record_stripe_checkout_completion(session):
+    """
+    Shared by the Stripe webhook and the client-side `confirm_checkout`
+    endpoint. Given a completed Stripe Checkout Session (dict-like; its
+    `subscription` key may already be an expanded object or just an id),
+    creates/updates the local Subscription and Payment rows and returns
+    (subscription, payment).
+
+    Webhooks need a publicly reachable URL, which `localhost` is not in
+    local development, so `confirm_checkout` lets the frontend trigger
+    this same logic right after the Stripe redirect, using the session id.
+    """
+
+    session = _stripe_as_dict(session)
+
+    if session.get("mode") != "subscription":
+        return None, None
+
+    subscription_ref = session.get("subscription")
+
+    if not subscription_ref:
+        return None, None
+
+    if isinstance(subscription_ref, str):
+        stripe_subscription = _stripe_as_dict(stripe.Subscription.retrieve(subscription_ref))
+    else:
+        stripe_subscription = _stripe_as_dict(subscription_ref)
+
+    metadata = stripe_subscription.get("metadata") or {}
+    user_id = metadata.get("user_id")
+    plan_id = metadata.get("plan_id")
+
+    if not user_id or not plan_id:
+        logger.error("Stripe subscription metadata missing.")
+        return None, None
+
+    user = User.objects.get(pk=user_id)
+    plan = SubscriptionPlan.objects.get(pk=plan_id)
+
+    status_map = {
+        "active": Subscription.Status.ACTIVE,
+        "trialing": Subscription.Status.ACTIVE,
+        "past_due": Subscription.Status.PAST_DUE,
+        "canceled": Subscription.Status.CANCELED,
+        "incomplete": Subscription.Status.INCOMPLETE,
+        "unpaid": Subscription.Status.PAST_DUE,
+    }
+
+    subscription_status = status_map.get(
+        stripe_subscription.get("status"),
+        Subscription.Status.INCOMPLETE,
+    )
+
+    subscription, _ = Subscription.objects.update_or_create(
+        stripe_subscription_id=stripe_subscription["id"],
+        defaults={
+            "user": user,
+            "plan": plan,
+            "stripe_customer_id": stripe_subscription["customer"],
+            "status": subscription_status,
+            "start_date": timezone.now(),
+        },
+    )
+
+    payment = None
+
+    if session.get("payment_status") == "paid":
+        payment, _ = Payment.objects.update_or_create(
+            stripe_checkout_session_id=session["id"],
+            defaults={
+                "user_id": user_id,
+                "subscription": subscription,
+                "amount": (session.get("amount_total", 0) or 0) / 100,
+                "status": Payment.Status.SUCCESS,
+            },
+        )
+
+    return subscription, payment
+
+
+# ============================================================
 # SUBSCRIPTION VIEWSET
 # ============================================================
 
@@ -790,7 +891,15 @@ class SubscriptionViewSet(viewsets.ViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        plan = serializer.validated_data["plan"]
+        plan_id = serializer.validated_data["plan_id"]
+
+        try:
+            plan = SubscriptionPlan.objects.get(pk=plan_id, is_active=True)
+        except SubscriptionPlan.DoesNotExist:
+            return Response(
+                {"message": "Subscription plan not found."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if not plan.stripe_price_id:
             return Response(
@@ -846,6 +955,71 @@ class SubscriptionViewSet(viewsets.ViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+    # CONFIRM CHECKOUT (client-side fallback for local dev, where Stripe's
+    # webhook cannot reach a plain `localhost` backend)
+    @action(detail=False, methods=["post"])
+    def confirm_checkout(self, request):
+
+        session_id = request.data.get("session_id")
+
+        if not session_id:
+            return Response(
+                {"message": "session_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            session = stripe.checkout.Session.retrieve(
+                session_id,
+                expand=["subscription"],
+            )
+        except stripe.StripeError:
+            return Response(
+                {"message": "Invalid or expired checkout session."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        session = _stripe_as_dict(session)
+
+        session_user_id = (session.get("metadata") or {}).get("user_id")
+
+        if session_user_id and str(session_user_id) != str(request.user.pk):
+            return Response(
+                {"message": "This checkout session does not belong to you."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if session.get("payment_status") != "paid":
+            return Response(
+                {
+                    "message": "Payment has not completed yet.",
+                    "payment_status": session.get("payment_status"),
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        try:
+            subscription, _ = record_stripe_checkout_completion(session)
+        except (User.DoesNotExist, SubscriptionPlan.DoesNotExist):
+            return Response(
+                {"message": "Related user or plan not found."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not subscription:
+            return Response(
+                {"message": "This checkout session is not a subscription."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "message": "Subscription activated successfully.",
+                "subscription": SubscriptionSerializer(subscription).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
 
 # ============================================================
 # PAYMENT VIEWSET
@@ -891,56 +1065,14 @@ class StripeWebhookView(APIView):
             )
 
         event_type = event["type"]
-        data = event["data"]["object"]
+        data = _stripe_as_dict(event["data"]["object"])
 
         try:
 
-            # Checkout completed: retrieve subscription from Stripe.
+            # Checkout completed: creates/updates Subscription + Payment.
+            # (Same code path `confirm_checkout` uses as a local-dev fallback.)
             if event_type == "checkout.session.completed":
-
-                if data.get("mode") == "subscription":
-
-                    stripe_subscription = stripe.Subscription.retrieve(
-                        data["subscription"]
-                    )
-
-                    metadata = stripe_subscription.get("metadata", {})
-                    user_id = metadata.get("user_id")
-                    plan_id = metadata.get("plan_id")
-
-                    if not user_id or not plan_id:
-                        logger.error("Stripe subscription metadata missing.")
-                        return Response({"received": True})
-
-                    user = User.objects.get(pk=user_id)
-                    plan = SubscriptionPlan.objects.get(pk=plan_id)
-
-                    stripe_status = stripe_subscription.get("status")
-
-                    status_map = {
-                        "active": Subscription.Status.ACTIVE,
-                        "trialing": Subscription.Status.ACTIVE,
-                        "past_due": Subscription.Status.PAST_DUE,
-                        "canceled": Subscription.Status.CANCELED,
-                        "incomplete": Subscription.Status.INCOMPLETE,
-                        "unpaid": Subscription.Status.PAST_DUE,
-                    }
-
-                    subscription_status = status_map.get(
-                        stripe_status,
-                        Subscription.Status.INCOMPLETE,
-                    )
-
-                    Subscription.objects.update_or_create(
-                        stripe_subscription_id=stripe_subscription["id"],
-                        defaults={
-                            "user": user,
-                            "plan": plan,
-                            "stripe_customer_id": stripe_subscription["customer"],
-                            "status": subscription_status,
-                            "start_date": timezone.now(),
-                        },
-                    )
+                record_stripe_checkout_completion(data)
 
             # Subscription status updates from Stripe.
             elif event_type in [
@@ -980,30 +1112,6 @@ class StripeWebhookView(APIView):
                         else None
                     ),
                 )
-
-            # Record successful checkout payment.
-            if event_type == "checkout.session.completed":
-
-                if data.get("payment_status") == "paid":
-
-                    user_id = data.get("metadata", {}).get("user_id")
-                    subscription = Subscription.objects.filter(
-                        user_id=user_id,
-                        stripe_subscription_id=data.get("subscription"),
-                    ).first()
-
-                    if user_id:
-                        Payment.objects.update_or_create(
-                            stripe_checkout_session_id=data["id"],
-                            defaults={
-                                "user_id": user_id,
-                                "subscription": subscription,
-                                "amount": (
-                                    data.get("amount_total", 0) / 100
-                                ),
-                                "status": Payment.Status.SUCCESS,
-                            },
-                        )
 
         except (User.DoesNotExist, SubscriptionPlan.DoesNotExist):
             logger.exception("Stripe webhook related record not found.")

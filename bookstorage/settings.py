@@ -32,6 +32,18 @@ ALLOWED_HOSTS = [
 ]
 
 
+# CORS Configuration (allows the separate frontend to call this API)
+CORS_ALLOW_ALL_ORIGINS = DEBUG
+
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
+CORS_ALLOW_CREDENTIALS = True
+
+
 # Installed Applications
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -45,8 +57,9 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt.token_blacklist",
 
     "drf_spectacular",
-   
+
     "storages",
+    "corsheaders",
 
     "API",
 ]
@@ -55,6 +68,7 @@ INSTALLED_APPS = [
 # Middleware
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
