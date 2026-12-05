@@ -5,8 +5,10 @@ from django.shortcuts import render
 import logging
 import secrets
 import uuid
+from decimal import Decimal
 
 import stripe
+from botocore.exceptions import BotoCoreError, ClientError
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -14,6 +16,7 @@ from django.contrib.auth.hashers import make_password, check_password
 from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.db import transaction, IntegrityError
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from django.utils.text import get_valid_filename
 from django.views.decorators.csrf import csrf_exempt
@@ -21,7 +24,7 @@ from django.utils.decorators import method_decorator
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.parsers import MultiPartParser, FormParser
@@ -50,6 +53,7 @@ from .serializer import (
     VerifyResetOTPSerializer,
     ResetPasswordSerializer,
     UserSerializer,
+    AccountStatusSerializer,
     ProfileSerializer,
     SubscriptionPlanSerializer,
     SubscriptionSerializer,
@@ -59,12 +63,46 @@ from .serializer import (
     SubscriptionCheckoutSerializer,
 )
 
-from .tasks import send_email_task
+from .tasks import send_email_task, send_payment_success_email_task
 
 
 logger = logging.getLogger(__name__)
 
 stripe.api_key = settings.STRIPE_SECRET_KEY
+
+
+class IsSuperuser(BasePermission):
+    message = "Superuser access required."
+
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.is_superuser
+        )
+
+
+def _delete_user_data(user):
+    file_keys = list(
+        StoredFile.objects.filter(user=user).values_list("file_key", flat=True)
+    )
+    profile = Profile.objects.filter(user=user).first()
+    if profile and profile.profile_picture:
+        file_keys.append(profile.profile_picture.name)
+
+    for file_key in file_keys:
+        default_storage.delete(file_key)
+
+    user.delete()
+
+
+def _can_remove_active_superuser(user):
+    if not user.is_superuser or not user.is_active:
+        return True
+    return User.objects.filter(
+        is_superuser=True,
+        is_active=True,
+    ).exclude(pk=user.pk).exists()
 
 
 # ============================================================
@@ -252,6 +290,122 @@ def verify_password_reset_otp(email, otp):
 # ============================================================
 
 class AuthViewSet(viewsets.ViewSet):
+
+    @action(
+        detail=False,
+        methods=["get"],
+        permission_classes=[IsAuthenticated],
+    )
+    def me(self, request):
+        return Response(
+            {
+                "user": UserSerializer(request.user).data,
+                "is_superuser": request.user.is_superuser,
+            }
+        )
+
+    @action(
+        detail=False,
+        methods=["get"],
+        permission_classes=[IsSuperuser],
+    )
+    def accounts(self, request):
+        users = User.objects.order_by("-date_joined")
+        return Response(
+            [
+                {
+                    **UserSerializer(user).data,
+                    "is_staff": user.is_staff,
+                    "is_superuser": user.is_superuser,
+                    "is_active": user.is_active,
+                    "date_joined": user.date_joined,
+                }
+                for user in users
+            ]
+        )
+
+    @action(
+        detail=False,
+        methods=["patch", "delete"],
+        url_path=r"accounts/(?P<user_id>[^/.]+)",
+        permission_classes=[IsSuperuser],
+    )
+    def account_detail(self, request, user_id=None):
+        try:
+            user = User.objects.get(pk=user_id)
+        except User.DoesNotExist:
+            return Response(
+                {"detail": "Account not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if request.method == "PATCH":
+            serializer = AccountStatusSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            is_active = serializer.validated_data["is_active"]
+            if not is_active and user.pk == request.user.pk:
+                return Response(
+                    {"detail": "You cannot disable your own account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not is_active and not _can_remove_active_superuser(user):
+                return Response(
+                    {"detail": "The last active superuser cannot be disabled."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            user.is_active = is_active
+            user.save(update_fields=["is_active"])
+            return Response(
+                {
+                    **UserSerializer(user).data,
+                    "is_staff": user.is_staff,
+                    "is_superuser": user.is_superuser,
+                    "is_active": user.is_active,
+                    "date_joined": user.date_joined,
+                }
+            )
+
+        if user.pk == request.user.pk:
+            return Response(
+                {"detail": "Use the self-service account deletion endpoint."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not _can_remove_active_superuser(user):
+            return Response(
+                {"detail": "The last active superuser cannot be deleted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            _delete_user_data(user)
+        except (BotoCoreError, ClientError, OSError):
+            logger.exception("Could not remove data for account %s.", user.pk)
+            return Response(
+                {"detail": "Could not delete the account's stored data."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(
+        detail=False,
+        methods=["delete"],
+        permission_classes=[IsAuthenticated],
+    )
+    def delete_account(self, request):
+        if not _can_remove_active_superuser(request.user):
+            return Response(
+                {"detail": "The last active superuser cannot delete their account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            _delete_user_data(request.user)
+        except (BotoCoreError, ClientError, OSError):
+            logger.exception("Could not remove data for account %s.", request.user.pk)
+            return Response(
+                {"detail": "Could not delete the account's stored data."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     # REGISTER API
     @extend_schema(request=RegisterSerializer)
@@ -723,14 +877,158 @@ class ProfileViewSet(viewsets.ModelViewSet):
 # SUBSCRIPTION PLAN VIEWSET
 # ============================================================
 
-class SubscriptionPlanViewSet(viewsets.ReadOnlyModelViewSet):
-
-    queryset = SubscriptionPlan.objects.filter(
-        is_active=True
-    ).order_by("price")
-
+class SubscriptionPlanViewSet(viewsets.ModelViewSet):
     serializer_class = SubscriptionPlanSerializer
-    permission_classes = [AllowAny]
+    stripe_intervals = {
+        "monthly": "month",
+        "yearly": "year",
+    }
+
+    def get_permissions(self):
+        permission_classes = (
+            [AllowAny]
+            if self.action in ["list", "retrieve"]
+            else [IsSuperuser]
+        )
+        return [permission() for permission in permission_classes]
+
+    def get_queryset(self):
+        plans = SubscriptionPlan.objects.all().order_by("price")
+        if self.request.user.is_superuser:
+            return plans
+        return plans.filter(is_active=True)
+
+    def _create_stripe_price(self, plan_data, product_id=None):
+        if not product_id:
+            product_data = {"name": plan_data["name"]}
+            if plan_data.get("description"):
+                product_data["description"] = plan_data["description"]
+            product_id = stripe.Product.create(**product_data).id
+
+        price = stripe.Price.create(
+            product=product_id,
+            unit_amount=int(Decimal(str(plan_data["price"])) * 100),
+            currency="usd",
+            recurring={
+                "interval": self.stripe_intervals[plan_data["billing_interval"]]
+            },
+        )
+        return price
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        plan = serializer.save()
+
+        try:
+            price = self._create_stripe_price(serializer.validated_data)
+        except stripe.StripeError:
+            logger.exception("Could not create Stripe price for plan %s.", plan.pk)
+            plan.delete()
+            return Response(
+                {"detail": "Could not create the plan's Stripe price."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        plan.stripe_price_id = price.id
+        plan.save(update_fields=["stripe_price_id"])
+        return Response(
+            self.get_serializer(plan).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        plan = self.get_object()
+        original_name = plan.name
+        serializer = self.get_serializer(
+            plan,
+            data=request.data,
+            partial=partial,
+        )
+        serializer.is_valid(raise_exception=True)
+        updates = serializer.validated_data
+
+        price_changed = (
+            ("price" in updates and updates["price"] != plan.price)
+            or (
+                "billing_interval" in updates
+                and updates["billing_interval"] != plan.billing_interval
+            )
+            or not plan.stripe_price_id
+        )
+
+        try:
+            if price_changed:
+                product_id = None
+                if plan.stripe_price_id:
+                    old_price = _stripe_as_dict(
+                        stripe.Price.retrieve(plan.stripe_price_id)
+                    )
+                    product = old_price.get("product")
+                    product_id = product.get("id") if isinstance(product, dict) else product
+
+                plan_data = {
+                    "name": updates.get("name", plan.name),
+                    "description": updates.get("description", plan.description),
+                    "price": updates.get("price", plan.price),
+                    "billing_interval": updates.get(
+                        "billing_interval",
+                        plan.billing_interval,
+                    ),
+                }
+                new_price = self._create_stripe_price(plan_data, product_id)
+                if product_id and plan_data["name"] != original_name:
+                    stripe.Product.modify(product_id, name=plan_data["name"])
+                if plan.stripe_price_id:
+                    stripe.Price.modify(plan.stripe_price_id, active=False)
+                plan = serializer.save(stripe_price_id=new_price.id)
+            else:
+                new_name = updates.get("name", original_name)
+                if new_name != original_name and plan.stripe_price_id:
+                    old_price = _stripe_as_dict(
+                        stripe.Price.retrieve(plan.stripe_price_id)
+                    )
+                    product = old_price.get("product")
+                    product_id = product.get("id") if isinstance(product, dict) else product
+                    if product_id:
+                        stripe.Product.modify(product_id, name=new_name)
+                plan = serializer.save()
+        except stripe.StripeError:
+            logger.exception("Could not update Stripe price for plan %s.", plan.pk)
+            return Response(
+                {"detail": "Could not update the plan's Stripe price."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        return Response(self.get_serializer(plan).data)
+
+    def destroy(self, request, *args, **kwargs):
+        plan = self.get_object()
+        if Subscription.objects.filter(plan=plan).exists():
+            return Response(
+                {"detail": "Plans with subscription history cannot be deleted."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        try:
+            if plan.stripe_price_id:
+                stripe.Price.modify(plan.stripe_price_id, active=False)
+        except stripe.StripeError:
+            logger.exception("Could not deactivate Stripe price for plan %s.", plan.pk)
+            return Response(
+                {"detail": "Could not deactivate the plan's Stripe price."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        try:
+            plan.delete()
+        except ProtectedError:
+            return Response(
+                {"detail": "Plans with subscription history cannot be deleted."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 # ============================================================
@@ -821,15 +1119,34 @@ def record_stripe_checkout_completion(session):
     payment = None
 
     if session.get("payment_status") == "paid":
-        payment, _ = Payment.objects.update_or_create(
-            stripe_checkout_session_id=session["id"],
-            defaults={
-                "user_id": user_id,
-                "subscription": subscription,
-                "amount": (session.get("amount_total", 0) or 0) / 100,
-                "status": Payment.Status.SUCCESS,
-            },
-        )
+        with transaction.atomic():
+            payment, _ = Payment.objects.select_for_update().update_or_create(
+                stripe_checkout_session_id=session["id"],
+                defaults={
+                    "user": user,
+                    "subscription": subscription,
+                    "amount": (session.get("amount_total", 0) or 0) / 100,
+                    "status": Payment.Status.SUCCESS,
+                },
+            )
+            if not payment.confirmation_email_queued:
+                try:
+                    send_payment_success_email_task.delay(
+                        user.get_username(),
+                        user.email,
+                        plan.name,
+                        f"{payment.amount:.2f}",
+                        (session.get("currency") or "usd").upper(),
+                        plan.billing_interval,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not queue payment confirmation email for user %s.",
+                        user.pk,
+                    )
+                else:
+                    payment.confirmation_email_queued = True
+                    payment.save(update_fields=["confirmation_email_queued"])
 
     return subscription, payment
 
@@ -841,6 +1158,20 @@ def record_stripe_checkout_completion(session):
 class SubscriptionViewSet(viewsets.ViewSet):
 
     permission_classes = [IsAuthenticated]
+
+    @action(
+        detail=False,
+        methods=["get"],
+        permission_classes=[IsSuperuser],
+    )
+    def admin_list(self, request):
+        subscriptions = Subscription.objects.select_related(
+            "user",
+            "plan",
+        ).order_by("-created_at")
+        return Response(
+            SubscriptionSerializer(subscriptions, many=True).data
+        )
 
     # CURRENT SUBSCRIPTION
     @action(detail=False, methods=["get"])
@@ -1031,9 +1362,13 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Payment.objects.filter(
-            user=self.request.user
+        payments = Payment.objects.select_related(
+            "user",
+            "subscription",
         ).order_by("-created_at")
+        if self.request.user.is_superuser:
+            return payments
+        return payments.filter(user=self.request.user)
 
 
 # ============================================================

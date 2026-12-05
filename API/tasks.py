@@ -185,3 +185,38 @@ Sub Book Storage Team
         message,
         email,
     )
+
+
+# ==========================================
+# PAYMENT SUCCESS EMAIL
+# ==========================================
+
+@shared_task(
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 3},
+)
+def send_payment_success_email_task(
+    name,
+    email,
+    plan_name,
+    amount,
+    currency,
+    billing_interval,
+):
+    subject = "Payment Successful - MAX File Storage"
+    message = f"""
+Hello {name},
+
+Your payment was successful and your subscription is active.
+
+Plan: {plan_name}
+Amount paid: {currency} {amount}
+Billing interval: {billing_interval}
+
+Thank you for choosing MAX File Storage.
+
+MAX File Storage Team
+"""
+
+    return send_project_email(subject, message, email)

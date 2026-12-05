@@ -1,9 +1,32 @@
 from django.db import models
-
-# Create your models here.
-
-from django.db import models
 from django.conf import settings
+from django.core.files.storage import FileSystemStorage
+from django.utils.deconstruct import deconstructible
+
+import os
+import uuid
+
+from storages.backends.s3 import S3Storage
+
+
+ProfilePictureStorageBackend = (
+    FileSystemStorage if settings.DEBUG else S3Storage
+)
+
+
+@deconstructible
+class ProfilePictureStorage(ProfilePictureStorageBackend):
+    if not settings.DEBUG:
+        def get_available_name(self, name, max_length=None):
+            # UUID keys avoid S3 HEAD checks when choosing an available name.
+            return name
+
+
+def profile_picture_upload_to(instance, filename):
+    extension = os.path.splitext(filename)[1].lower()
+    if len(extension) > 10 or (extension and not extension[1:].isalnum()):
+        extension = ""
+    return f"profile_pictures/{uuid.uuid4().hex}{extension}"
 
 
 # ==============================
@@ -17,9 +40,12 @@ class Profile(models.Model):
         related_name="profile"
     )
     phone = models.CharField(max_length=20, blank=True)
+    country = models.CharField(max_length=100, blank=True)
+    profession = models.CharField(max_length=100, blank=True)
     bio = models.TextField(blank=True)
     profile_picture = models.ImageField(
-        upload_to="profile_pictures/",
+        upload_to=profile_picture_upload_to,
+        storage=ProfilePictureStorage(),
         blank=True
     )
     created_at = models.DateTimeField(auto_now_add=True)
@@ -155,6 +181,7 @@ class Payment(models.Model):
         choices=Status.choices,
         default=Status.PENDING
     )
+    confirmation_email_queued = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

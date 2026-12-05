@@ -97,6 +97,11 @@ class UserSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class AccountStatusSerializer(serializers.Serializer):
+
+    is_active = serializers.BooleanField()
+
+
 # ============================================================
 # PROFILE SERIALIZER
 # ============================================================
